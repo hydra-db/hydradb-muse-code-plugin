@@ -1,0 +1,32 @@
+// The host that runs this plugin, as the suite needs to know it: where the host registers the
+// plugin's hooks, which environment it hands the runner, the JSON shape it reads back from a
+// hook, how its commands start the engine, and the labels the plugin stores. The engine is the
+// same in every HydraDB coding-agent plugin; this table is what differs.
+
+export const HOST = Object.freeze({
+  id: "muse-code",
+  name: "Muse Code",
+  source: "muse-code-plugin",
+  // `nested`: { hooks: { Event: [{ matcher, hooks: [{ command, timeout, async }] }] } }.
+  // `flat`: { hooks: { event: [{ command }] } }.
+  hooks: { file: ".muse/hooks.json", style: "nested" },
+  // The variables the host sets for the plugin's root and data directories. With no data
+  // variable the engine keeps its data in the project.
+  env: { root: [], data: [] },
+  // `nested`: { hookSpecificOutput: { hookEventName, additionalContext } }.
+  // `flat`: { additional_context }.
+  output: "nested",
+  // How the host's commands and skills start the engine: `runner` is scripts/run-plugin.sh,
+  // `node` is scripts/plugin.mjs.
+  commands: "node",
+  // The script the check command runs first, which must stay offline.
+  check: "scripts/check-runner.mjs",
+  // A JS shim the host loads instead of a hooks file, or null.
+  adapter: null,
+  // Live scenarios this host's own behaviour cannot pass, each with its finding id.
+  known: {"capture.host_flow":"F-forks-1"}
+});
+
+export const NOTE_TITLE = `${HOST.name} manual memory`;
+export const sessionTitle = (sessionId) => `${HOST.name} session ${sessionId}`;
+export const TRANSCRIPT_HEADING = `# ${HOST.name} session`;
