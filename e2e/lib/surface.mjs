@@ -4,16 +4,30 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { HOST } from "./host.mjs";
+import { adapterKey, HOST } from "./host.mjs";
 import { PLUGIN_ROOT } from "./sandbox.mjs";
 
 /** Each hook in the host's hooks file as `hook:<Event>:<subcommand>`, with its declared budget. */
 export function registeredHooks() {
+  if (HOST.adapter) {
+    // The shim's handlers, each with the engine subcommand the host table says it starts; the
+    // simulated tier fires every one and checks both lists against the shim itself. The shim
+    // discards the engine's exit code, so no handler can block the host.
+    return Object.entries(HOST.adapter.registrations).map(([registration, subcommand]) => ({
+      key: adapterKey(registration),
+      event: null,
+      registration,
+      subcommand,
+      matcher: "",
+      async: true,
+      timeoutMs: 30000
+    }));
+  }
   const config = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, HOST.hooks.file), "utf8"));
   const hooks = [];
   for (const [event, entries] of Object.entries(config.hooks || {})) {
     for (const entry of entries) {
-      for (const hook of HOST.hooks.style === "flat" ? [entry] : entry.hooks || []) {
+      for (const hook of HOST.hooks.style === "flat" ? [{ ...entry, async: HOST.hooks.async.includes(event) }] : entry.hooks || []) {
         const subcommand = /run-plugin\.sh"?\s+([a-z-]+)/.exec(hook.command || "")?.[1];
         hooks.push({
           key: `hook:${event}:${subcommand}`,
@@ -29,9 +43,17 @@ export function registeredHooks() {
   return hooks;
 }
 
-// The engine's hook handlers. A host that registers no hook for one still ships it, and the
-// suite reaches it as `engine:<subcommand>`.
-const ENGINE_HOOKS = ["session-start", "session-sync-hook", "user-prompt-submit", "post-tool-use", "stop"];
+// The engine's hook handlers, with the contract the engine is built for (the Claude Code
+// plugin's hooks/hooks.json). A host that registers no hook for one still ships it, and the
+// suite reaches it as `engine:<subcommand>` under that contract.
+const ENGINE_CONTRACT = {
+  "session-start": { async: false, timeoutMs: 15000 },
+  "session-sync-hook": { async: true, timeoutMs: 120000 },
+  "user-prompt-submit": { async: false, timeoutMs: 20000 },
+  "post-tool-use": { async: true, timeoutMs: 120000 },
+  stop: { async: false, timeoutMs: 20000 }
+};
+const ENGINE_HOOKS = Object.keys(ENGINE_CONTRACT);
 
 /** The surface keys that run `subcommand`: its registered hooks, or `engine:<subcommand>` when there are none. */
 export function hookKeys(subcommand) {
@@ -39,12 +61,9 @@ export function hookKeys(subcommand) {
   return keys.length || !ENGINE_HOOKS.includes(subcommand) ? keys : [`engine:${subcommand}`];
 }
 
-/**
- * The contract a run of `subcommand` is held to: its registered hook's, or a synchronous
- * 60 second hook when the host does not register one (the engine is still shipped and run).
- */
+/** The contract a run of `subcommand` is held to: its registered hook's, or the engine's own when the host registers none. */
 export function hookSpec(subcommand) {
-  return registeredHooks().find((hook) => hook.subcommand === subcommand) || { key: null, event: null, subcommand, async: false, timeoutMs: 60000 };
+  return registeredHooks().find((hook) => hook.subcommand === subcommand) || { key: null, event: null, subcommand, ...ENGINE_CONTRACT[subcommand] };
 }
 
 /**

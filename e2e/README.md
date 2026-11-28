@@ -29,6 +29,9 @@ Live tier (`e2e/live.test.mjs`):
   UserPromptSubmit hook where it has them, otherwise with direct `GET /context/status`,
   `POST /context/list` and `GET /context/inspect` calls. Those direct calls carry the header
   `X-HydraDB-E2E-Harness: 1`; the plugin's own requests never do.
+- Runs one more session through only the hooks the host registers, with the host's own stdin
+  and working directory (`capture.host_flow`, `sync.host_flow`, `edit.host_flow`), so a host
+  that never sends what the engine needs cannot pass with the suite's help.
 - Fails when a hook in `.muse/hooks.json`, a subcommand or alias in `scripts/plugin.mjs`, or
   an ingest mode in its usage text has no live scenario (`surface.completeness`).
 

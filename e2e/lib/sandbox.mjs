@@ -10,11 +10,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { HOST } from "./host.mjs";
+import { adapterKey, HOST } from "./host.mjs";
 
 export const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const RUNNER = path.join(PLUGIN_ROOT, "scripts", "run-plugin.sh");
 const ENGINE = path.join(PLUGIN_ROOT, "scripts", "plugin.mjs");
+const DRIVER = path.join(PLUGIN_ROOT, "e2e", "lib", "adapter-driver.mjs");
 
 /**
  * @typedef {object} RunResult
@@ -29,12 +30,13 @@ const ENGINE = path.join(PLUGIN_ROOT, "scripts", "plugin.mjs");
 /**
  * Spawn the plugin entry point and collect what it printed.
  * @param {string[]} args - subcommand and its arguments
- * @param {{cwd: string, env: Record<string,string>, stdin?: string, timeoutMs?: number, entry?: "runner"|"node"}} options
+ * @param {{cwd: string, env: Record<string,string>, stdin?: string, timeoutMs?: number, entry?: "runner"|"node", root?: string}} options
  * @returns {Promise<RunResult>}
  */
-export function runPluginProcess(args, { cwd, env, stdin = "", timeoutMs = 60000, entry = "runner" }) {
+export function runPluginProcess(args, { cwd, env, stdin = "", timeoutMs = 60000, entry = "runner", root }) {
   const started = Date.now();
-  const [command, prefix] = entry === "node" ? [process.execPath, [ENGINE]] : ["bash", [RUNNER]];
+  const runner = root ? path.join(root, "scripts", "run-plugin.sh") : RUNNER;
+  const [command, prefix] = { node: [process.execPath, [ENGINE]], driver: [process.execPath, [DRIVER]] }[entry] || ["bash", [runner]];
   return new Promise((resolve, reject) => {
     const child = spawn(command, [...prefix, ...args], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
     const out = [];
@@ -125,9 +127,21 @@ export async function createSandbox(label, settings = {}) {
       return runPluginProcess(args, { cwd: workspace, env: sandbox.env(env), stdin, timeoutMs, entry: HOST.commands });
     },
 
-    /** Run the engine through scripts/run-plugin.sh, the way the host's hooks do. */
-    runHook(args, { stdin = "", env = {}, timeoutMs } = {}) {
-      return runPluginProcess(args, { cwd: workspace, env: sandbox.env(env), stdin, timeoutMs, entry: "runner" });
+    /** Run the engine through scripts/run-plugin.sh, the way the host's hooks do; `root` is another install of the plugin. */
+    runHook(args, { stdin = "", env = {}, timeoutMs, cwd = workspace, root } = {}) {
+      const rootEnv = root ? Object.fromEntries(HOST.env.root.map((name) => [name, root])) : {};
+      return runPluginProcess(args, { cwd, env: sandbox.env({ ...rootEnv, ...env }), stdin, timeoutMs, entry: "runner", root });
+    },
+
+    /** The plugin copied into its own install directory, for a host that runs hooks from there. */
+    async install() {
+      const dir = path.join(base, "install");
+      await fs.cp(PLUGIN_ROOT, dir, {
+        recursive: true,
+        force: false,
+        filter: (source) => !/[\\/](\.git|node_modules|e2e|\.hydradb-plugin-data)$/.test(source)
+      });
+      return dir;
     },
 
     async writeFile(relPath, content) {
@@ -264,4 +278,82 @@ export async function writeTranscript(sandbox, sessionId, turns) {
 /** Run one hook event the way the hooks file wires it: subcommand plus stdin JSON. */
 export function runHook(sandbox, subcommand, input, options = {}) {
   return sandbox.runHook([subcommand], { ...options, stdin: JSON.stringify(input) });
+}
+
+/**
+ * Load the plugin's JS shim with a fake host and fire `steps` in one process
+ * (e2e/lib/adapter-driver.mjs), in the project directory with the sandbox's environment. A
+ * `bash` first on PATH logs each engine subcommand the shim starts. Returns the run with its
+ * parsed `output`: { registered, steps: [{ fire, result, spawned, error }] }.
+ */
+export async function runAdapter(sandbox, steps, { config = {}, env = {}, timeoutMs = 180000 } = {}) {
+  const bin = path.join(sandbox.base, "bin");
+  const log = path.join(sandbox.base, `spawned-${randomId()}.log`);
+  await fs.mkdir(bin, { recursive: true });
+  await fs.writeFile(path.join(bin, "bash"), `#!/bin/sh\nprintf '%s\\n' "$2" >> "$E2E_SPAWN_LOG"\nexec /bin/bash "$@"\n`, { mode: 0o755 });
+  const plan = { kind: HOST.adapter.kind, root: PLUGIN_ROOT, file: HOST.adapter.file, config, steps };
+  const run = await runPluginProcess([], {
+    cwd: sandbox.workspace,
+    env: sandbox.env({ PATH: `${bin}:${process.env.PATH || "/usr/bin:/bin"}`, E2E_SPAWN_LOG: log, ...env }),
+    stdin: JSON.stringify(plan),
+    timeoutMs,
+    entry: "driver"
+  });
+  const last = run.stdout.trim().split("\n").pop();
+  if (run.code !== 0 || !last) throw new Error(`the adapter driver exited ${run.code}: ${run.stderr.slice(0, 400)}`);
+  return { ...run, output: JSON.parse(last) };
+}
+
+/**
+ * One turn through the shim the way its host fires it (HOST.adapter.turn), writing the edited
+ * file just before the edit handler. Returns each step with the surface key it ran.
+ */
+export async function runAdapterTurn(sandbox, sessionId, data) {
+  const filePath = path.join(sandbox.workspace, data.editPath);
+  const steps = HOST.adapter.turn.flatMap((fire) => [
+    ...(fire === HOST.adapter.edit ? [{ write: filePath, content: data.content }] : []),
+    { fire, data: { sessionId, prompt: data.prompt, reply: data.reply, filePath } }
+  ]);
+  const run = await runAdapter(sandbox, steps);
+  return run.output.steps.map((step) => ({ hook: adapterKey(step.fire), ...step }));
+}
+
+// The stdin Cursor sends, per https://cursor.com/docs/hooks: common fields plus the event's own.
+function cursorInput(sandbox, sessionId, hookEventName, fields) {
+  return {
+    conversation_id: sessionId,
+    generation_id: `gen-${randomId()}`,
+    model: "claude-opus-5-5",
+    hook_event_name: hookEventName,
+    cursor_version: "3.2.0",
+    workspace_roots: [sandbox.workspace],
+    user_email: null,
+    transcript_path: null,
+    ...fields
+  };
+}
+
+const CURSOR_FIELDS = {
+  "session-start": (sessionId) => ({ session_id: sessionId, is_background_agent: false, composer_mode: "agent" }),
+  "session-sync-hook": (sessionId) => ({ session_id: sessionId, is_background_agent: false, composer_mode: "agent" }),
+  "user-prompt-submit": (_sessionId, data) => ({ prompt: data.prompt, attachments: [] }),
+  "post-tool-use": (_sessionId, data) => ({ file_path: data.filePath, edits: [{ old_string: "", new_string: data.content }] }),
+  stop: () => ({ status: "completed", loop_count: 0 })
+};
+
+/**
+ * Run a registered hook the way the host runs it: the stdin the host sends for its event, from
+ * the working directory the host runs it in. `data` holds the turn: prompt, reply, filePath, content.
+ */
+export async function runHostHook(sandbox, hook, sessionId, data) {
+  const claude = {
+    "session-start": () => hookInput.sessionStart(sandbox, sessionId),
+    "session-sync-hook": () => hookInput.sessionStart(sandbox, sessionId),
+    "user-prompt-submit": () => hookInput.userPromptSubmit(sandbox, sessionId, data.prompt),
+    "post-tool-use": () => hookInput.postToolUse(sandbox, sessionId, "Write", { file_path: data.filePath, content: data.content }),
+    stop: () => hookInput.stop(sandbox, sessionId, data.reply)
+  };
+  const input = HOST.payloads === "cursor" ? cursorInput(sandbox, sessionId, hook.event, CURSOR_FIELDS[hook.subcommand](sessionId, data)) : claude[hook.subcommand]();
+  const root = HOST.hookCwd[hook.event] === "plugin" ? await sandbox.install() : undefined;
+  return { hook: hook.key, ...(await runHook(sandbox, hook.subcommand, input, { cwd: root || sandbox.workspace, root })) };
 }

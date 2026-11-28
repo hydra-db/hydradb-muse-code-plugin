@@ -9,8 +9,8 @@ import { describe, test } from "node:test";
 
 import { ingestBodyViolations } from "./lib/accepted.mjs";
 import { HARNESS_HEADER } from "./lib/api.mjs";
-import { HOST, NOTE_TITLE, sessionTitle } from "./lib/host.mjs";
-import { createSandbox, hookContext, hookInput, parseStdoutJson, PLUGIN_ROOT, runHook } from "./lib/sandbox.mjs";
+import { adapterKey, HOST, NOTE_TITLE, sessionTitle } from "./lib/host.mjs";
+import { createSandbox, hookContext, hookInput, parseStdoutJson, PLUGIN_ROOT, runAdapter, runHook } from "./lib/sandbox.mjs";
 import { coverageGaps, hookKeys, hookSpec } from "./lib/surface.mjs";
 import { FAMILIES, FIXTURES, RESULTS, startSimulator } from "./simulator.mjs";
 
@@ -481,6 +481,61 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
 });
 
 // ---- whole-run checks ------------------------------------------------------------------
+
+describe("adapter handlers", { skip: HOST.adapter ? false : "this host loads no JS shim" }, () => {
+  const registrations = Object.entries(HOST.adapter?.registrations || {});
+
+  test("the shim registers exactly the handlers the host table names", async () =>
+    isolated("adapter-list", {}, async ({ sb }) => {
+      const { output } = await runAdapter(sb, []);
+      assert.deepEqual([...output.registered].sort(), registrations.map(([name]) => name).sort());
+    })
+  );
+
+  for (const [registration, subcommand] of registrations) {
+    test(`${registration} starts ${subcommand || "no engine subcommand"}`, async () =>
+      isolated("adapter-fire", {}, async ({ sim, sb }) => {
+        const filePath = await sb.writeFile("docs/edited.md", "# Edited\nThe release train leaves on Thursdays.\n");
+        const data = { sessionId: "sim-adapter", prompt: "When does the release train leave?", reply: "It leaves on Thursdays at nine.", filePath };
+        const run = await runAdapter(sb, [{ fire: registration, data }]);
+        assertNoKey(run);
+        const [step] = run.output.steps;
+        assert.equal(step.error, undefined, `${registration} threw`);
+        assert.deepEqual(step.spawned, subcommand ? [subcommand] : []);
+        if (subcommand) assert.ok(run.durationMs < 30000, `${registration} took ${run.durationMs}ms`);
+        covered.add(adapterKey(registration));
+      })
+    );
+  }
+
+  for (const result of ["500", "timeout", "non_json"]) {
+    test(`recall that fails with ${result} leaves the host's turn as it was`, async () =>
+      isolated("adapter-fail", {}, async ({ sim, sb }) => {
+        sim.setResult("query", result);
+        for (const fires of HOST.adapter.recall) {
+          const run = await runAdapter(sb, fires.map((fire) => ({ fire, data: { sessionId: "sim-fail", prompt: "When does the release train leave?" } })));
+          assertNoKey(run);
+          for (const step of run.output.steps) assert.equal(step.error, undefined, `${step.fire} threw on a failed recall`);
+          const last = run.output.steps.at(-1).result;
+          assert.ok(!last?.context || /recall was unavailable/.test(last.context), `${fires.join(" then ")} handed the host a failure as context: ${JSON.stringify(last)}`);
+          if (last && "kept" in last) assert.ok(last.kind === "enter" && last.kept, "the shim changed the host's decision");
+        }
+      })
+    );
+  }
+
+  test("credentials in the plugin config reach the engine", { skip: HOST.adapter?.config ? false : "this shim takes no plugin config" }, async () =>
+    isolated("adapter-config", { HYDRADB_API_KEY: "", HYDRADB_DATABASE: "", HYDRADB_BASE_URL: "" }, async ({ sim, sb }) => {
+      const fires = HOST.adapter.recall[0];
+      const config = { api_key: KEY, database: "config-db", base_url: sim.url };
+      const run = await runAdapter(sb, fires.map((fire) => ({ fire, data: { sessionId: "sim-config", prompt: "When does the release train leave?" } })), { config });
+      assertNoKey(run);
+      const queries = sim.requests.filter((request) => request.family === "query");
+      assert.ok(queries.length > 0, "the engine sent no query with the config's credentials");
+      assert.ok(queries.every((request) => request.json?.database === "config-db"), "the query did not use the config's database");
+    })
+  );
+});
 
 describe("whole run", () => {
   test("every registered hook and command ran in this tier", () => {
