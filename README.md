@@ -49,11 +49,12 @@ commands are available once the workspace is trusted. Manage with
 
 ### 3. Hooks (automatic capture + sync)
 
-`.muse/hooks.json` wires lifecycle events to the engine:
+`.muse/hooks.json` wires [lifecycle events](https://dev.meta.ai/docs/muse-code/extending#hooks) to the engine:
 
 | Event | Engine action |
 |---|---|
 | `SessionStart` | sync workspace docs into HydraDB |
+| `UserPromptSubmit` | record the prompt, which `Stop` pairs with the reply |
 | `PostToolUse` (file writes) | incremental sync |
 | `Stop` | capture the completed turn |
 
