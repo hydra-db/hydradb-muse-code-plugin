@@ -96,6 +96,11 @@ equivalent approval profile) the skill's tool call is blocked in headless mode.
   repo root as cwd (the commands use `./scripts/run-plugin.sh`, which self-resolves
   the plugin root from its own location).
 
+## HydraDB API
+
+The plugin calls the HydraDB v2 API. For the API reference, see
+[docs.hydradb.com/api-reference/v2](https://docs.hydradb.com/api-reference/v2).
+
 ## License
 
 Apache-2.0 - Copyright (c) 2026 HydraDB
