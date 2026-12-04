@@ -71,7 +71,7 @@ Then set credentials (resolved by the shared engine):
 
 ```bash
 export HYDRADB_API_KEY="your-api-key"
-export HYDRADB_DATABASE="your-tenant-id"
+export HYDRADB_DATABASE="your-database"
 ```
 
 ## Running (two flags are required)
