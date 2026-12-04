@@ -31,14 +31,23 @@ Add HydraDB to your Muse settings `mcp_servers` block (see `settings.snippet.jso
   "mcp_servers": {
     "hydradb": {
       "transport": "streamable_http",
-      "url": "https://mcp.hydradb.com",
-      "headers": { "Authorization": "Bearer ${HYDRADB_API_KEY}" },
+      "url": "https://mcp.hydradb.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${HYDRADB_API_KEY}",
+        "X-HydraDB-Database": "${HYDRADB_DATABASE}"
+      },
       "enabled": true,
       "mode": "optional"
     }
   }
 }
 ```
+
+The MCP server needs the `/mcp` path and the `X-HydraDB-Database` header. Without the
+header, it rejects every request with `400 Missing Hydra DB database`. Muse Code replaces
+`${HYDRADB_API_KEY}` and `${HYDRADB_DATABASE}` with the values of the environment
+variables that you set below. To use one collection, also add
+`"X-HydraDB-Collection": "your-collection"`.
 
 ### 2. Skills (slash commands)
 
@@ -86,7 +95,11 @@ equivalent approval profile) the skill's tool call is blocked in headless mode.
 - The exact `.muse/hooks.json` schema and whether hook commands run with the
   repo root as cwd (the commands use `./scripts/run-plugin.sh`, which self-resolves
   the plugin root from its own location).
-- The auth handshake for `mcp.hydradb.com` (bearer header vs. an MCP auth step).
+
+## HydraDB API
+
+The plugin calls the HydraDB v2 API. For the API reference, see
+[docs.hydradb.com/api-reference/v2](https://docs.hydradb.com/api-reference/v2).
 
 ## License
 
