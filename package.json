@@ -26,7 +26,6 @@
     "scripts",
     "tests/openapi-query.test.mjs",
     "tests/engine.test.mjs",
-    "hydradb-api-info",
     "settings.snippet.json",
     "config.example.json",
     ".hydradb-plugin.json.example",

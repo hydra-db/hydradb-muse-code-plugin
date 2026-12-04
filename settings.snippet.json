@@ -3,8 +3,11 @@
   "mcp_servers": {
     "hydradb": {
       "transport": "streamable_http",
-      "url": "https://mcp.hydradb.com",
-      "headers": { "Authorization": "Bearer ${HYDRADB_API_KEY}" },
+      "url": "https://mcp.hydradb.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${HYDRADB_API_KEY}",
+        "X-HydraDB-Database": "${HYDRADB_DATABASE}"
+      },
       "enabled": true,
       "mode": "optional"
     }
