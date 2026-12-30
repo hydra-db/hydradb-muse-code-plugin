@@ -8,7 +8,8 @@ import process from "node:process";
 
 import { formatStatus, loadConfig, noApiKeyMessage, PROJECT_CONFIG_FILES } from "./lib/config.mjs";
 import { HOST } from "./lib/host.mjs";
-import { buildHydraContextBlock } from "./lib/context-format.mjs";
+import { buildHydraContextBlock, buildContextString, escapeContextTag, usesServerPrompt } from "./lib/context-format.mjs";
+import { recallBlock, saveRecallOutput } from "./lib/recall-output.mjs";
 import {
   combineRecallErrors,
   DEFAULT_MEMORY_CAPTURE_INSTRUCTIONS,
@@ -100,23 +101,25 @@ function emitJson(value) {
   process.stdout.write(`${JSON.stringify(value)}\n`);
 }
 
-function emitHookContext(hookEventName, additionalContext) {
+function hookContextOutput(hookEventName, additionalContext) {
   // Cursor reads a flat { additional_context } field; Claude/Codex read the
   // nested hookSpecificOutput shape. Only sessionStart/postToolUse can inject on
   // Cursor, so any other event emits nothing there.
   if (process.env.HYDRADB_HOOK_FORMAT === "cursor") {
-    if (additionalContext) {
-      emitJson({ additional_context: additionalContext });
-    }
-    return;
+    return additionalContext ? { additional_context: additionalContext } : undefined;
   }
 
-  emitJson({
+  return {
     hookSpecificOutput: {
       hookEventName,
       additionalContext
     }
-  });
+  };
+}
+
+function emitHookContext(hookEventName, additionalContext) {
+  const output = hookContextOutput(hookEventName, additionalContext);
+  if (output) emitJson(output);
 }
 
 async function appendDebugLog(dataDir, enabled, event, payload) {
@@ -586,6 +589,7 @@ async function handleUserPromptSubmit() {
       searchMode: configResult.config.searchMode,
       skipped: true,
       reason: client ? "auto-recall-disabled" : "not-configured",
+      ...(!client ? { errors: configResult.errors.map(redactSecrets) } : {}),
       updatedAt: now
     };
     await writeState(dataDir, state);
@@ -617,13 +621,13 @@ async function handleUserPromptSubmit() {
 
   const recall = await performRecall(client, configResult.config, prompt);
 
-  const additionalContext = buildHydraContextBlock({
+  const additionalContext = await recallBlock({
     query: prompt,
-    memory: recall.memory,
-    knowledge: recall.knowledge,
-    errors: recall.errors,
-    maxContextChars: configResult.config.maxContextChars
-  });
+    ...recall,
+    maxContextChars: configResult.config.maxContextChars,
+    maxOutputBytes: HOST.hookOutputBytes,
+    outputBytes: (block) => Buffer.byteLength(`${JSON.stringify(hookContextOutput("UserPromptSubmit", block))}\n`)
+  }, configResult.projectRoot);
 
   state.lastRecall = {
     sessionId: input.session_id || "unknown",
@@ -642,8 +646,8 @@ async function handleUserPromptSubmit() {
     updatedAt: now
   };
   if (configResult.config.debug) {
-    state.lastRecall.memory = recall.memory;
-    state.lastRecall.knowledge = recall.knowledge;
+    state.lastRecall.memory = structuredRecallResult(recall.memory);
+    state.lastRecall.knowledge = structuredRecallResult(recall.knowledge);
   }
   await writeState(dataDir, state);
   await appendDebugLog(dataDir, configResult.config.debug, "user-prompt-submit", {
@@ -818,7 +822,7 @@ function formatStatusText(summary) {
     `ingestionMode: ${summary.resolvedConfig.ingestionMode}`,
     `recallMode: ${summary.resolvedConfig.recallMode}`,
     `graphContext: ${summary.resolvedConfig.graphContext}`,
-    `maxContextChars: ${summary.resolvedConfig.maxContextChars}`,
+    `maxContextChars: ${summary.resolvedConfig.maxContextChars ?? "not set"}`,
     `requestTimeoutMs: ${summary.resolvedConfig.requestTimeoutMs}`,
     `writeTimeoutMs: ${summary.resolvedConfig.writeTimeoutMs}`,
     `maxMemoryCharsPerChunk: ${summary.resolvedConfig.maxMemoryCharsPerChunk}`,
@@ -860,6 +864,7 @@ function formatLastRecallText(lastRecall) {
 
   if (lastRecall.skipped) {
     lines.push(`reason: ${lastRecall.reason || "unknown"}`);
+    if (lastRecall.errors?.length) lines.push(`errors: ${lastRecall.errors.join(" | ")}`);
     return lines.join("\n");
   }
 
@@ -1020,8 +1025,20 @@ function renderRecallText(result) {
     lines.push("");
     lines.push(`errors: ${result.errors.join(" | ")}`);
   }
+  for (const [label, response] of [["MEMORY", result.memory], ["KNOWLEDGE", result.knowledge]]) {
+    const details = buildContextString(label, { ...response, chunks: [], llmPrompt: undefined });
+    if (details) lines.push("", details);
+  }
 
-  return lines.join("\n");
+  return escapeContextTag(lines.join("\n"));
+}
+
+function structuredRecallResult({ llmPrompt, ...result }) {
+  return result;
+}
+
+function commandResultBytes(text) {
+  return Buffer.byteLength(JSON.stringify(`${text}\n`)) + HOST.commandResultOverheadBytes;
 }
 
 async function handleRecall(args, commandName = "recall") {
@@ -1034,20 +1051,39 @@ async function handleRecall(args, commandName = "recall") {
 
   const runtime = await getRuntime();
   if (!runtime.client) {
-    throw notConfiguredError(runtime);
+    const error = notConfiguredError(runtime);
+    const details = runtime.configResult.errors;
+    throw details.length ? new Error(`${error.message}\n${details.join("\n")}`) : error;
   }
 
   const payload = {
     query,
     ...(await performRecall(runtime.client, runtime.configResult.config, query))
   };
+  const serverText = usesServerPrompt(payload.memory) || usesServerPrompt(payload.knowledge);
 
   if (jsonMode) {
-    emitJson(payload);
+    const result = {
+      additionalContext: buildHydraContextBlock(payload),
+      ...payload,
+      memory: structuredRecallResult(payload.memory),
+      knowledge: structuredRecallResult(payload.knowledge)
+    };
+    const file = serverText && commandResultBytes(JSON.stringify(result)) > HOST.commandOutputBytes
+      ? await saveRecallOutput(runtime.configResult.projectRoot, result.additionalContext)
+      : "";
+    emitJson(file ? { additionalContextPath: file, ...result } : result);
     return;
   }
 
-  process.stdout.write(`${renderRecallText(payload)}\n`);
+  const text = serverText
+    ? await recallBlock({
+        ...payload,
+        maxOutputBytes: HOST.commandOutputBytes,
+        outputBytes: commandResultBytes
+      }, runtime.configResult.projectRoot)
+    : renderRecallText(payload);
+  process.stdout.write(`${text}\n`);
 }
 
 async function handleSyncWorkspace(args) {

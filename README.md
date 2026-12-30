@@ -3,22 +3,41 @@
 Persistent, cross-session memory for [Muse Code](https://dev.meta.ai/docs/muse-code)
 (Meta's terminal coding agent), powered by [HydraDB](https://hydradb.com).
 
-Muse Code exposes three extension points - **MCP**, **skills**, and **hooks** -
-and this integration uses all three over the same shared engine
-(`scripts/plugin.mjs`) as the Claude Code / Codex / Cursor / OpenCode plugins.
+Muse Code exposes **MCP**, **skills**, and **hooks**. The skills and hooks in
+this repo use the plugin engine (`scripts/plugin.mjs`). The remote HydraDB MCP
+server runs separately.
 
 ## How recall works on Muse Code
 
-Muse Code hooks **cannot inject context back to the model** (per the
-[docs](https://dev.meta.ai/docs/muse-code/extending): hooks "enforce checks,
-format code, or block actions"). So there is **no per-prompt auto-recall via
-hooks** here - recall is agent-invoked, through **MCP** or **skills**:
+In a trusted Muse Code workspace, `UserPromptSubmit` can supply HydraDB recall
+as model context. The `query` and `auto-recall` skills can also run a search.
 
 | Extension point | Role | HydraDB use |
 |---|---|---|
 | **MCP** (`mcp_servers`) | tools the agent may call | recall (`hydradb_query`) + ingest |
-| **Skills** (`.claude/skills/`) | `/`-invoked slash commands | manual recall / remember / sync |
-| **Hooks** (`.muse/hooks.json`) | run commands on lifecycle events | **automatic capture + doc sync** |
+| **Skills** (`.claude/skills/`) | slash commands or model-invoked skills | recall, remember, and sync |
+| **Hooks** (`.muse/hooks.json`) | run commands on lifecycle events | prompt-time recall, capture, and doc sync |
+
+The plugin passes HydraDB's sanitized `llm_prompt` in `<hydradb-context>`, not
+a summary built from shortened chunks. If the server does not return that
+field, the plugin falls back to its own formatter. `query --json` still
+returns the structured results and adds the full block as `additionalContext`.
+The skills use plain `query` so the block has more room in Muse's command
+output.
+
+Muse Code 1.5.5 limits hook stdout to **16 KiB**, including the hook JSON.
+Its default command-tool output budget is **32 KiB**, including the tool
+wrapper. For long recall, the plugin fits whole results in the preview and
+points to a private file in `.hydradb-plugin-data/recall/`. The model can use
+`muse.read_file` in line ranges to see the complete text. An oversized
+`query --json` stays machine-readable and may include `additionalContextPath`
+for the same reason. Later overflow writes clean up files older than a week.
+Custom Muse tool-output limits can further restrict what the host shows.
+
+There is no plugin-wide default cap on server text. Set `maxContextChars`
+(or `HYDRADB_MAX_CONTEXT_CHARS` where the hook environment permits it) to
+limit the prompt-time preview. Remove that setting if you want to use the
+full available hook budget.
 
 ## Setup
 
@@ -56,45 +75,39 @@ Muse Code auto-discovers skills from `.claude/skills/` (and `.codex/skills`,
 commands are available once the workspace is trusted. Manage with
 `muse skills list` / `muse skills enable <id> --scope project`.
 
-### 3. Hooks (automatic capture + sync)
+### 3. Hooks (automatic recall, capture, and sync)
 
 `.muse/hooks.json` wires [lifecycle events](https://dev.meta.ai/docs/muse-code/extending#hooks) to the engine:
 
 | Event | Engine action |
 |---|---|
 | `SessionStart` | sync workspace docs into HydraDB |
-| `UserPromptSubmit` | record the prompt, which `Stop` pairs with the reply |
+| `UserPromptSubmit` | recall relevant context and record the prompt for `Stop` |
 | `PostToolUse` (file writes) | incremental sync |
 | `Stop` | capture the completed turn |
 
-Then set credentials (resolved by the shared engine):
+Configure the plugin from the example files. Muse clears most environment
+variables for hook commands, so use an ignored `.hydradb-plugin.local.json`
+with settings that can be resolved from the hook, or explicitly configure the
+hook environment. Do not commit credentials. For commands that inherit your
+shell environment you can also use:
 
 ```bash
 export HYDRADB_API_KEY="your-api-key"
 export HYDRADB_DATABASE="your-database"
 ```
 
-## Running (two flags are required)
+## Running
 
-Muse gates project skills/hooks behind workspace trust, and the recall skill
-needs permission to run `node`. Both are required or recall silently no-ops:
+Muse gates project skills and hooks behind workspace trust. Skill commands
+also need permission to run `node`. For example, when a profile permits it:
 
 ```bash
-# --trust-workspace  loads the project skills + hooks (else they are skipped)
-# --yolo             allows the auto-recall skill to run Bash(node *) (or use an
-#                    approval profile that permits it) so recall can execute
-muse exec --trust-workspace --yolo "what did we decide about X?"
+muse exec --trust-workspace "what did we decide about X?"
 ```
 
-Verified end to end: the agent invokes the model-invocable `auto-recall` skill,
-which queries HydraDB and answers from recalled context. Without `--yolo` (or an
-equivalent approval profile) the skill's tool call is blocked in headless mode.
-
-## To verify against your Muse build
-
-- The exact `.muse/hooks.json` schema and whether hook commands run with the
-  repo root as cwd (the commands use `./scripts/run-plugin.sh`, which self-resolves
-  the plugin root from its own location).
+Use `node scripts/plugin.mjs last-recall --json` to inspect what the hook
+emitted. This does not confirm that the host forwarded it to the model.
 
 ## HydraDB API
 

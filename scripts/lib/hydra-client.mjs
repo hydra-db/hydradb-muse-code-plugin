@@ -1,5 +1,6 @@
 import { createHydraWrapper, classifyIngestion } from "./hydra/index.mjs";
-import { chunkCutMarker, redactSecrets, truncateMarked, unwrapAppKnowledgeEnvelope } from "./sanitize.mjs";
+import { completeChunkText, serverResultStarts } from "./context-format.mjs";
+import { chunkCutMarker, normalizeText, redactPartialPrivateKey, redactSecrets, truncateMarked, unwrapAppKnowledgeEnvelope } from "./sanitize.mjs";
 
 const DEFAULT_API_BASE = "https://api.hydradb.com";
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
@@ -124,7 +125,7 @@ function extractChunkRelations(chunk) {
 // names without treating ordinary words such as tokenizer as credentials.
 const compactCredentialAliases = new Set(
   ["", "access", "refresh", "auth", "authentication", "bearer", "id", "session", "api", "client", "service", "user", "app", "oauth", "db", "database"]
-    .flatMap((prefix) => ["password", "token", "secret", "apikey", "authorization", "cookie", "privatekey"]
+    .flatMap((prefix) => ["password", "passwd", "pwd", "token", "secret", "apikey", "authorization", "cookie", "privatekey", "credential", "credentials"]
       .flatMap((suffix) => [prefix + suffix, prefix + suffix + "value", prefix + suffix + "header"]))
 );
 
@@ -139,17 +140,17 @@ function isCredentialKey(key) {
   const tail = parts.slice(-3).join("_");
   const pair = parts.slice(-2).join("_");
   return compactCredentialAliases.has(parts.at(-1)) ||
-    ["password", "secret", "token", "cookie", "authorization", "apikey", "privatekey"].includes(parts.at(-1)) ||
-    ["api_key", "private_key", "secret_key"].includes(pair) || tail === "secret_access_key";
+    ["password", "passwd", "pwd", "secret", "token", "cookie", "authorization", "apikey", "privatekey", "credential", "credentials"].includes(parts.at(-1)) ||
+    ["api_key", "access_key", "private_key", "secret_key"].includes(pair) || tail === "secret_access_key";
 }
 
 // Preserve structured response extensions without bypassing secret redaction.
 function redactStructured(value) {
-  if (typeof value === "string") return redactSecrets(value);
+  if (typeof value === "string") return redactPartialPrivateKey(redactSecrets(value));
   if (Array.isArray(value)) return value.map(redactStructured);
   if (value && typeof value === "object") return Object.fromEntries(
     Object.entries(value).map(([key, entry]) => [
-      key,
+      redactSecrets(key),
       isCredentialKey(key)
         ? "[REDACTED]"
         : redactStructured(entry)
@@ -362,9 +363,9 @@ function extractDetailedQueryPaths(response) {
 const CHUNK_TEXT_CHARS = 1200;
 
 function normalizeChunk(chunk) {
-  const stored = redactSecrets(extractChunkText(chunk)).trim();
-  const sourceId = chunk?.source_id || chunk?.id || "";
-  return {
+  const stored = redactPartialPrivateKey(redactSecrets(extractChunkText(chunk))).trim();
+  const sourceId = redactSecrets(chunk?.source_id || chunk?.id || "");
+  const parsed = {
     title: trimText(redactSecrets(extractChunkTitle(chunk)), 120),
     sourceTitle: trimText(redactSecrets(extractChunkTitle(chunk)), 120),
     text: truncateMarked(stored, CHUNK_TEXT_CHARS, (_omitted, kept) => chunkCutMarker(stored.length, kept.length, sourceId)),
@@ -387,6 +388,106 @@ function normalizeChunk(chunk) {
       trimText(redactSecrets(entry), 120)
     )
   };
+  return Object.defineProperty(parsed, completeChunkText, { value: stored });
+}
+
+function unwrapSyncedFile(line) {
+  try {
+    const { id, url, content } = JSON.parse(line);
+    if (id?.startsWith("claude-file:") && url?.startsWith("hydradb://workspace/") && content?.text?.trim()) {
+      return content.text;
+    }
+  } catch {}
+  return line;
+}
+
+function splitTableRow(row) {
+  const text = row.trim();
+  const cells = [];
+  let start = 0;
+  for (let index = 0; index < text.length; index++) {
+    if (text[index] === "\\") index++;
+    else if (text[index] === "|") {
+      cells.push(text.slice(start, index));
+      start = index + 1;
+    }
+  }
+  cells.push(text.slice(start));
+  if (!cells[0]) cells.shift();
+  if (cells.at(-1) === "") cells.pop();
+  return cells;
+}
+
+const cellText = (cell) => cell.replace(/\\([\\|_*`])/g, "$1").trim();
+const columnName = (cell) => typeof cell === "string"
+  ? cellText(cell).replace(/[*`]/g, "").replace(/\s*\([^()]*\)\s*$/, "")
+  : "";
+const tableDivider = (row) => row.includes("|") && splitTableRow(row).every((cell) => /^\s*:?-{3,}:?\s*$/.test(cell));
+
+function mapTableRows(table, redact) {
+  if (Array.isArray(table)) return table.map((item) => mapTableRows(item, redact));
+  if (!table || typeof table !== "object") return table;
+  const columns = Array.isArray(table.columns)
+    ? table.columns.map((column) => typeof column === "string" ? column : column?.name ?? column?.key)
+    : [];
+  const mapRows = (rows) => rows.map((row) => Array.isArray(row)
+    ? row.map((value, index) => isCredentialKey(columnName(columns[index] ?? "")) ? redact(value) : value)
+    : row && typeof row === "object"
+      ? Object.fromEntries(Object.entries(row).map(([key, value]) => [key, isCredentialKey(key) ? redact(value) : value]))
+      : row);
+  return {
+    ...table,
+    ...(Array.isArray(table.records) ? { records: mapRows(table.records) } : {}),
+    ...(Array.isArray(table.rows) ? { rows: mapRows(table.rows) } : {})
+  };
+}
+
+function redactPromptTables(text, table) {
+  const unsafeValues = new Set();
+  const addValue = (value) => {
+    if (value && typeof value === "object") Object.values(value).forEach(addValue);
+    else if (value != null && String(value).trim()) unsafeValues.add(String(value).trim());
+  };
+  mapTableRows(table, addValue);
+  const lines = text.split("\n");
+  for (let i = 0; i + 1 < lines.length; i++) {
+    if (!lines[i].includes("|") || !tableDivider(lines[i + 1])) continue;
+    const columns = splitTableRow(lines[i]).map(columnName);
+    if (columns.length !== splitTableRow(lines[i + 1]).length) continue;
+    const unsafe = new Set(columns.flatMap((name, index) => isCredentialKey(name) ? [index] : []));
+    const rows = [];
+    let end = i + 2;
+    for (; end < lines.length && lines[end].includes("|"); end++) {
+      const cells = splitTableRow(lines[end]);
+      cells.forEach((cell, index) => {
+        if (unsafeValues.has(cellText(cell))) unsafe.add(index);
+      });
+      rows.push(cells);
+    }
+    if (unsafe.size) {
+      rows.forEach((cells, offset) => {
+        lines[i + 2 + offset] = `|${cells.map((cell, index) => unsafe.has(index) ? " [REDACTED] " : cell).join("|")}|`;
+      });
+    }
+    i = end - 1;
+  }
+  const safe = lines.join("\n");
+  if (!unsafeValues.size) return safe;
+  const quoted = [...unsafeValues].sort((a, b) => b.length - a.length)
+    .map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return safe.replace(new RegExp(`(?<![\\p{L}\\p{N}_])(?:${quoted.join("|")})(?![\\p{L}\\p{N}_])`, "gu"), "[REDACTED:credential-table-value]");
+}
+
+function normalizeLlmPrompt(response, resultIds) {
+  if (typeof response?.llm_prompt !== "string") return "";
+  const prompt = redactPromptTables(
+    normalizeText(response.llm_prompt).trim().replace(/^\{[^\n]*"hydradb:\/\/workspace\/[^\n]*\}$/gm, unwrapSyncedFile),
+    response.tabular_data
+  );
+  const starts = [0, ...serverResultStarts(prompt, resultIds).map(({ offset }) => offset).filter(Boolean)];
+  return starts.map((offset, index) => (
+    redactPartialPrivateKey(redactSecrets(prompt.slice(offset, starts[index + 1])))
+  )).join("");
 }
 
 // Reads the historical snake_case retrieval shape. Its input already arrives
@@ -413,9 +514,14 @@ export function normalizeRetrievalResponse(response) {
     chunkIdToGroupIds: sanitizeChunkIdToGroupIds(response?.graph_context?.chunk_id_to_group_ids)
   };
 
+  const llmPrompt = normalizeLlmPrompt(response, Array.isArray(rawChunks) ? rawChunks.map((chunk) => ({
+    sourceId: chunk?.source_id || chunk?.id,
+    chunkUuid: extractChunkUuid(chunk)
+  })) : []);
   return {
     chunks,
-    ...(response?.tabular_data != null ? { tabularData: redactStructured(response.tabular_data) } : {}),
+    ...(llmPrompt ? { llmPrompt } : {}),
+    ...(response?.tabular_data != null ? { tabularData: redactStructured(mapTableRows(response.tabular_data, () => "[REDACTED]")) } : {}),
     ...(response?.temporal_facts != null ? { temporalFacts: redactStructured(response.temporal_facts) } : {}),
     ...(response?.warnings != null ? { warnings: redactStructured(response.warnings) } : {}),
     queryPaths: extractQueryPaths(response),
@@ -602,5 +708,5 @@ export class HydraClient {
 export function combineRecallErrors(results) {
   return results
     .filter((entry) => entry.status === "rejected")
-    .map((entry) => coerceErrorMessage(entry.reason));
+    .map((entry) => redactPartialPrivateKey(redactSecrets(coerceErrorMessage(entry.reason))));
 }

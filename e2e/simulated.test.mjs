@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, test } from "node:test";
 
@@ -91,6 +92,128 @@ function assertNoKey(run) {
   assert.ok(!run.stdout.includes(KEY), "API key printed to stdout");
   assert.ok(!run.stderr.includes(KEY), "API key printed to stderr");
 }
+
+const FULL_RECALL_DECISION = "The backup relay uses the saffron schedule.";
+
+function longRecall(size) {
+  const chunks = Array.from({ length: 12 }, (_, i) => {
+    const title = `Relay decision ${i + 1}`;
+    const tail = `RELAY-TAIL-${i + 1}`;
+    const head = `Relay opening ${i + 1}. `;
+    const filler = "Stable reference for the backup relay. ".repeat(Math.ceil(size / 30));
+    return {
+      source_id: `relay-${i + 1}`, title,
+      chunk_content: `${head}${filler.slice(0, size - head.length - tail.length)}${tail}`
+    };
+  });
+  const results = chunks.map(({ source_id, title, chunk_content }, i) => (
+    `### ${i + 1}. ${title}\n- **Relevance:** 0.95 · **Type:** memory\n- **Id:** ${source_id}\n\n**Original content:**\n${chunk_content}`
+  )).join("\n\n");
+  const llm_prompt = `# Instructions\n\nThis is the response markdown for the query: which relay schedule?\n\n` +
+    `## Results\n\nThe chunks retrieved for this query, ranked by relevance to it.\n\n${results}\n\n` +
+    `## Related facts\n\nFacts from the knowledge graph that connect entities in the results.\n\n- ${FULL_RECALL_DECISION}`;
+  return { chunks, llm_prompt };
+}
+
+test("the prompt hook and model-facing query deliver all twelve server results", async () => {
+  await isolated("full-recall-900", { HYDRADB_MAX_MEMORY_RESULTS: "12" }, async ({ sim, sb }) => {
+    const { chunks, llm_prompt } = longRecall(900);
+    sim.setQueryData("memory", { chunks, llm_prompt });
+    const prompt = "which relay schedule?";
+    const hook = await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "full-recall", prompt));
+    assertHookContract("user-prompt-submit", hook);
+    const context = hookContext(parseStdoutJson(hook.stdout));
+    assert.ok(context.includes(llm_prompt), `hook emitted ${context.length} characters; decision=${context.includes(FULL_RECALL_DECISION)}, first tail=${context.includes("RELAY-TAIL-1")}, result 11=${context.includes("### 11.")}, result 12=${context.includes("### 12.")}`);
+    assert.match(context, /^<hydradb-context>\n[\s\S]*\n<\/hydradb-context>$/);
+    const query = await sb.run(["query", prompt]);
+    assert.equal(query.code, 0, query.stderr);
+    assert.equal(query.stdout.trimEnd(), context);
+    const recall = await sb.run(["recall", prompt]);
+    assert.equal(recall.code, 0, recall.stderr);
+    assert.equal(recall.stdout, query.stdout);
+    for (const skill of ["query", "auto-recall"]) {
+      const markdown = await fs.readFile(path.join(PLUGIN_ROOT, ".claude", "skills", skill, "SKILL.md"), "utf8");
+      const command = /```bash\n([^\n]+)\n```/.exec(markdown)?.[1];
+      assert.ok(command, `${skill} must document the command the model runs`);
+      const result = await sb.runHook([command], { entry: "shell", env: { CLAUDE_PLUGIN_ROOT: PLUGIN_ROOT, ARGUMENTS: prompt } });
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(result.stdout, query.stdout, `${skill} did not return the complete block to its caller`);
+    }
+    assert.ok(sim.requests.every(({ json }) => json.max_results === 12));
+  });
+});
+
+test("JSON query retains parsed results and the complete model-facing block", async () => {
+  await isolated("full-recall-1700", { HYDRADB_MAX_MEMORY_RESULTS: "12" }, async ({ sim, sb }) => {
+    const { chunks, llm_prompt } = longRecall(1700);
+    sim.setQueryData("memory", { chunks, llm_prompt });
+    const query = await sb.run(["query", "--json", "which relay schedule?"]);
+    assert.equal(query.code, 0, query.stderr);
+    const payload = parseStdoutJson(query.stdout);
+    assert.equal(payload.memory.chunks.length, 12);
+    assert.equal(payload.memory.chunks[0].text.length, 1200);
+    assert.equal(payload.memory.chunks[0].title, chunks[0].title);
+    assert.ok(payload.additionalContext?.includes(llm_prompt), `JSON decision=${query.stdout.includes(FULL_RECALL_DECISION)}, first tail=${query.stdout.includes("RELAY-TAIL-1")}`);
+    assert.match(payload.additionalContext, /^<hydradb-context>\n[\s\S]*\n<\/hydradb-context>$/);
+    assert.equal(await fs.readFile(payload.additionalContextPath, "utf8"), payload.additionalContext);
+  });
+});
+
+function assertCompletePreview(text, chunks) {
+  const visible = chunks.filter(({ title }) => text.includes(`. ${title}\n`));
+  assert.ok(visible.length > 1 && visible.length < chunks.length);
+  for (const { chunk_content } of visible) assert.ok(text.includes(chunk_content), "a result was cut");
+  assert.match(text, new RegExp(`\\b${chunks.length - visible.length} of ${chunks.length} results omitted\\b`));
+  assert.ok(text.includes(FULL_RECALL_DECISION));
+  return JSON.parse(/use Read on ("[^"\n]+") in line ranges/.exec(text)?.[1]);
+}
+
+test("hook and command overflow use complete results and a private readable file", async () => {
+  await isolated("recall-overflow", { HYDRADB_MAX_MEMORY_RESULTS: "12" }, async ({ sim, sb }) => {
+    const { chunks, llm_prompt } = longRecall(3500);
+    sim.setQueryData("memory", { chunks, llm_prompt });
+    const transcriptPath = await sb.writeFile("not-a-host-transcript/session.jsonl", "not a transcript");
+    const hook = await runHook(sb, "user-prompt-submit", {
+      ...hookInput.userPromptSubmit(sb, "overflow", "which relay schedule?"),
+      transcript_path: transcriptPath
+    });
+    assertHookContract("user-prompt-submit", hook);
+    assert.ok(Buffer.byteLength(hook.stdout) <= 16 * 1024);
+    const inline = hookContext(parseStdoutJson(hook.stdout));
+    const hookFile = assertCompletePreview(inline, chunks);
+    const query = await sb.run(["query", "which relay schedule?"]);
+    assert.equal(query.code, 0, query.stderr);
+    assert.ok(Buffer.byteLength(JSON.stringify(query.stdout)) < 32 * 1024);
+    const queryFile = assertCompletePreview(query.stdout, chunks);
+    for (const file of [hookFile, queryFile]) {
+      assert.equal(path.dirname(file), path.join(sb.workspace, ".hydradb-plugin-data", "recall"));
+      assert.ok((await fs.readFile(file, "utf8")).includes(llm_prompt));
+      if (process.getuid) assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+    }
+    assert.deepEqual(await fs.readdir(path.dirname(transcriptPath)), ["session.jsonl"]);
+  });
+});
+
+test("an explicit prompt cap wins without shortening JSON and unsafe overflow directories are not used", async () => {
+  await isolated("recall-explicit-cap", { HYDRADB_MAX_CONTEXT_CHARS: "3000", HYDRADB_MAX_MEMORY_RESULTS: "12" }, async ({ sim, sb }) => {
+    const { chunks, llm_prompt } = longRecall(900);
+    sim.setQueryData("memory", { chunks, llm_prompt });
+    const outside = path.join(sb.base, "outside");
+    await fs.mkdir(outside);
+    await fs.symlink(outside, path.join(sb.dataDir, "recall"), "junction");
+    const hook = await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "unsafe-path", "which relay schedule?"));
+    const inline = hookContext(parseStdoutJson(hook.stdout));
+    assert.ok(inline.length <= 3000);
+    assert.match(inline, /results omitted; run query --json outside the tool/);
+    assert.doesNotMatch(inline, /use Read/);
+    assert.deepEqual(await fs.readdir(outside), []);
+    const json = parseStdoutJson((await sb.run(["query", "--json", "which relay schedule?"])).stdout);
+    assert.ok(json.additionalContext.includes(llm_prompt));
+    const doctor = parseStdoutJson((await sb.run(["doctor", "--json"], { env: { HYDRADB_MAX_CONTEXT_CHARS: "Infinity" } })).stdout);
+    assert.equal(doctor.resolvedConfig.maxContextChars, null);
+    assert.ok(doctor.errors.includes("maxContextChars must be a number"));
+  });
+});
 
 // ---- route family x simulated result ---------------------------------------------------
 
