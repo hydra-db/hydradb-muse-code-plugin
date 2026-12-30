@@ -89,6 +89,18 @@ function assertNoKey(result) {
   assert.ok(!result.stdout.includes(API_KEY) && !result.stderr.includes(API_KEY), "the API key reached the output");
 }
 
+function assertExactNoteContext(context, text) {
+  const lines = context.split("\n");
+  const index = lines.findIndex((line, i) => {
+    if (line !== text) return false;
+    if (lines[i - 1] === `Source: ${NOTE_TITLE}`) return true;
+    const nearestHeading = lines.slice(0, i).findLast((previous) => /^### R?\d+\./.test(previous));
+    return nearestHeading?.replace(/^### R?\d+\.\s+/, "") === NOTE_TITLE &&
+      lines.slice(Math.max(0, i - 2), i).includes("**Original content:**");
+  });
+  assert.ok(index >= 0 || lines.includes(`- ${NOTE_TITLE}: ${text}`), "recall must show the exact title and the entire stored note");
+}
+
 /**
  * The chunk recall returned for `id`, asserted to carry `text` whole. For a memory stored with
  * infer the server appends "\n\nExtra context: ..." after the stored text; that part is model
@@ -309,10 +321,11 @@ scenario("query.memory", { covers: ["cmd:query"] }, async () => {
   assert.deepEqual(payload.errors, []);
   const chunk = assertRecalledWhole(payload, seed.ids.noteByText[TEXT.note], TEXT.note);
   assert.equal(chunk.title, NOTE_TITLE);
+  assertExactNoteContext(payload.additionalContext, TEXT.note);
 
   const text = await notes.run(["query", `payments release rule ${token("pay")}`]);
   assert.equal(text.code, 0, text.stderr);
-  assert.ok(text.stdout.includes(`- ${NOTE_TITLE}: ${TEXT.note}\n`), "the human output does not show the stored note whole");
+  assertExactNoteContext(text.stdout, TEXT.note);
 });
 
 for (const alias of ["search", "recall"]) {
@@ -352,8 +365,8 @@ scenario("recall.inject", { covers: hookKeys("user-prompt-submit") }, async () =
   assertNoKey(result);
   const context = hookContext(parseStdoutJson(result.stdout));
   assert.match(context, /^<hydradb-context>/);
-  assert.ok(context.includes(`Source: ${NOTE_TITLE}\n${TEXT.note}\n`), "the injected context does not carry the stored note whole");
-  assert.ok(context.length <= 7000);
+  assertExactNoteContext(context, TEXT.note);
+  assert.ok(Buffer.byteLength(result.stdout) <= 16 * 1024);
 });
 
 scenario("last_recall.output", { covers: ["cmd:last-recall"] }, async () => {
@@ -394,11 +407,10 @@ scenario("recall.caps.chunk", {}, async () => {
   const result = await runHook(notes, "user-prompt-submit", hookInput.userPromptSubmit(notes, `${SESSION_ID}-c`, `Summarise the ledger cutover incident review ${token("inc")}`));
   assertHookContract("user-prompt-submit", result);
   const context = hookContext(parseStdoutJson(result.stdout));
-  assert.ok(context.includes(TEXT.long.slice(0, 300)), "the long note was not injected");
-  assert.ok(
-    context.includes(TEXT.long) || /truncated|omitted|characters? (cut|dropped)|more in hydradb/i.test(context),
-    "the 700 character chunk cap cut the stored note and the block does not say so"
-  );
+  const pathMarker = /use Read on ("[^"\n]+") in line ranges/.exec(context);
+  const complete = pathMarker ? fs.readFileSync(JSON.parse(pathMarker[1]), "utf8") : context;
+  assertExactNoteContext(complete, TEXT.long);
+  assert.ok(Buffer.byteLength(result.stdout) <= 16 * 1024);
 });
 
 scenario("recall.caps.block", {}, async () => {
@@ -413,9 +425,13 @@ scenario("recall.caps.block", {}, async () => {
   const context = hookContext(parseStdoutJson(result.stdout));
   assert.ok(context.length <= 1200, `block is ${context.length} characters`);
   const lastRecall = parseStdoutJson((await notes.run(["last-recall", "--json"])).stdout);
-  const shown = (context.match(/^Chunk \d+$/gm) || []).length;
+  const shown = (context.match(/^(?:Chunk \d+$|### R?\d+\. )/gm) || []).length;
   assert.ok(lastRecall.memoryCount > shown, "the block cap did not cut anything; the scenario needs more recalled text");
   assert.match(context, /truncated|omitted|more results|\d+ more/i, `the block shows ${shown} of ${lastRecall.memoryCount} recalled chunks and does not say so`);
+  const pathMarker = /use Read on ("[^"\n]+") in line ranges/.exec(context);
+  assert.ok(pathMarker, "the omitted results must be readable");
+  const complete = fs.readFileSync(JSON.parse(pathMarker[1]), "utf8");
+  assert.ok([TEXT.note, TEXT.remember, TEXT.noteJson, TEXT.long].some((text) => complete.split("\n").includes(text)));
 });
 
 scenario("capture.stop.session", { covers: hookKeys("stop") }, async () => {

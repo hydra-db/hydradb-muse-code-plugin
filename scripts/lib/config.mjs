@@ -67,7 +67,7 @@ export const DEFAULTS = {
   ingestionMode: "memory",
   recallMode: "fast",
   graphContext: true,
-  maxContextChars: 7000,
+  maxContextChars: null,
   maxMemoryResults: 6,
   maxKnowledgeResults: 4,
   requestTimeoutMs: 15000,
@@ -199,7 +199,16 @@ function resolveEnvObject(value) {
 
 async function readJsonFile(filePath) {
   const raw = await fs.readFile(filePath, "utf8");
-  return JSON.parse(raw);
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("invalid JSON");
+  }
+  if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+    throw new Error("expected a JSON object");
+  }
+  return parsed;
 }
 
 async function fileExists(filePath) {
@@ -229,7 +238,7 @@ function parseNumber(value, fallback, errors, label, options = {}) {
     return fallback;
   }
 
-  if (typeof value !== "number" || Number.isNaN(value)) {
+  if (!Number.isFinite(value)) {
     errors.push(`${label} must be a number`);
     return fallback;
   }
@@ -383,7 +392,9 @@ export async function loadConfig(cwd, dataDir) {
     autoIngest: parseEnvBoolean("HYDRADB_AUTO_INGEST", errors),
     graphContext: parseEnvBoolean("HYDRADB_GRAPH_CONTEXT", errors),
     debug: parseEnvBoolean("HYDRADB_DEBUG", errors),
-    maxContextChars: parseEnvNumber("HYDRADB_MAX_CONTEXT_CHARS"),
+    maxContextChars: process.env.HYDRADB_MAX_CONTEXT_CHARS?.trim()
+      ? Number(process.env.HYDRADB_MAX_CONTEXT_CHARS)
+      : undefined,
     maxMemoryResults: parseEnvNumber("HYDRADB_MAX_MEMORY_RESULTS"),
     maxKnowledgeResults: parseEnvNumber("HYDRADB_MAX_KNOWLEDGE_RESULTS"),
     requestTimeoutMs: parseEnvNumber("HYDRADB_REQUEST_TIMEOUT_MS"),

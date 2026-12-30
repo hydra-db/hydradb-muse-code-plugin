@@ -248,8 +248,8 @@ async function readPending(file) {
 }
 
 async function writeAtomically(file, text) {
-  const tempPath = `${file}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(tempPath, text, "utf8");
+  const tempPath = `${file}.${crypto.randomUUID()}.tmp`;
+  await fs.writeFile(tempPath, text, { encoding: "utf8", mode: 0o600, flag: "wx" });
   await fs.rename(tempPath, file);
 }
 
