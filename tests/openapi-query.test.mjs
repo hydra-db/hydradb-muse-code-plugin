@@ -284,6 +284,41 @@ test("a source that quotes a canonical section title stays atomic on overflow", 
   assert.ok(text.includes(FACT_SECTION.trim()));
 });
 
+test("with no corroborated result, section lookalikes are not excerpted from an oversized prompt", () => {
+  const oversized = "Stored text. ".repeat(350) + FACT_SECTION + "\nThis is still stored text.";
+  const memory = normalizeRetrievalResponse({ chunks: [], llm_prompt: oversized });
+  const text = buildHydraContextBlock({ query: "q", memory, maxContextChars: 1600 });
+  assert.doesNotMatch(text, /saffron schedule|still stored text/);
+  assert.match(text, /1 other part omitted/);
+});
+
+test("credential headers, label-value rows, and bold labels are redacted in server and fallback text", () => {
+  const note = [
+    "| Service | **DB Password** | Status |",
+    "| - | - | - |",
+    "| Ledger | secret-table-cell | Working |",
+    "",
+    "| Field | Value |",
+    "| --- | --- |",
+    "| `api_key` | private-row-value |",
+    "| Role | Operator |",
+    "",
+    "- **Authorization:** short-auth-value · **Owner:** Rowan",
+    "- __API key__: short-api-value"
+  ].join("\n");
+  for (const response of [serverAnswer([note]), { chunks: [{ title: "Old server note", text: note }] }]) {
+    const memory = normalizeRetrievalResponse(response);
+    const context = buildHydraContextBlock({ query: "q", memory });
+    for (const output of [context, memory.chunks[0].text]) {
+      assert.doesNotMatch(output, /secret-table-cell|private-row-value|short-auth-value|short-api-value/);
+      assert.match(output, /\| Ledger \| \[REDACTED\] \| Working \|/);
+      assert.match(output, /\| `api_key` \| \[REDACTED\] \|/);
+      assert.match(output, /\| Role \| Operator \|/);
+      assert.match(output, /\*\*Owner:\*\* Rowan/);
+    }
+  }
+});
+
 test("only a plugin-synced file envelope is unwrapped in the server prompt", () => {
   const ownJson = '{"id":"INC-42","content":"Unmodified user-owned JSON","resolution":"keep all fields"}';
   const synced = JSON.stringify({

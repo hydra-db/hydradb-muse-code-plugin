@@ -195,10 +195,11 @@ test("hook and command overflow use complete results and a private readable file
 });
 
 test("an explicit prompt cap wins without shortening JSON and unsafe overflow directories are not used", async () => {
-  await isolated("recall-explicit-cap", { HYDRADB_MAX_CONTEXT_CHARS: "3000", HYDRADB_MAX_MEMORY_RESULTS: "12" }, async ({ sim, sb }) => {
+  await isolated("recall-explicit-cap", { HYDRADB_MAX_CONTEXT_CHARS: " ", HYDRADB_MAX_MEMORY_RESULTS: "12" }, async ({ sim, sb }) => {
     const { chunks, llm_prompt } = longRecall(900);
     sim.setQueryData("memory", { chunks, llm_prompt });
     const outside = path.join(sb.base, "outside");
+    await sb.writeFile(".hydradb-plugin.local.json", JSON.stringify({ maxContextChars: 3000 }));
     await fs.mkdir(outside);
     await fs.symlink(outside, path.join(sb.dataDir, "recall"), "junction");
     const hook = await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "unsafe-path", "which relay schedule?"));
@@ -209,9 +210,32 @@ test("an explicit prompt cap wins without shortening JSON and unsafe overflow di
     assert.deepEqual(await fs.readdir(outside), []);
     const json = parseStdoutJson((await sb.run(["query", "--json", "which relay schedule?"])).stdout);
     assert.ok(json.additionalContext.includes(llm_prompt));
+    const blank = parseStdoutJson((await sb.run(["doctor", "--json"])).stdout);
+    assert.equal(blank.resolvedConfig.maxContextChars, 3000);
     const doctor = parseStdoutJson((await sb.run(["doctor", "--json"], { env: { HYDRADB_MAX_CONTEXT_CHARS: "Infinity" } })).stdout);
     assert.equal(doctor.resolvedConfig.maxContextChars, null);
     assert.ok(doctor.errors.includes("maxContextChars must be a number"));
+  });
+});
+
+test("an oversized single result is readable in line ranges without changing the exact overflow text", async () => {
+  await isolated("recall-long-line", {}, async ({ sim, sb }) => {
+    const long = "点検完了。🙂".repeat(3500) + "FINAL LONG LINE MARKER";
+    const chunks = [{ source_id: "long-memory", title: "Long memory", chunk_content: long }];
+    const llm_prompt = `### 1. Long memory\n- **Relevance:** 0.95\n- **Id:** long-memory\n\n**Original content:**\n${long}`;
+    sim.setQueryData("memory", { chunks, llm_prompt });
+    const hook = await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "long-line", "find the memory"));
+    assertHookContract("user-prompt-submit", hook);
+    const context = hookContext(parseStdoutJson(hook.stdout));
+    assert.doesNotMatch(context, /点検完了|FINAL LONG LINE MARKER/);
+    const readPath = JSON.parse(/use Read on ("[^"\n]+") in line ranges/.exec(context)?.[1]);
+    const view = await fs.readFile(readPath, "utf8");
+    assert.match(view, /Muse Read view: lines starting with ↳ continue/);
+    assert.ok(view.split("\n").every((line) => Buffer.byteLength(line) <= 4000));
+    assert.ok(view.replace(/\n↳ /g, "").includes(llm_prompt));
+    const payload = parseStdoutJson((await sb.run(["query", "--json", "find the memory"])).stdout);
+    assert.equal(await fs.readFile(payload.additionalContextPath, "utf8"), payload.additionalContext);
+    assert.equal(await fs.readFile(payload.additionalContextReadPath, "utf8"), view);
   });
 });
 

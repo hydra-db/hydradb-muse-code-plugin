@@ -202,7 +202,18 @@ function blockCutMarker(omitted) {
 }
 
 const RESULT_START = /^### (R?)(\d+)\. [^\n]+\n((?:- \*\*[^\n]+\n)+)/gm;
-const SECTION_START = /^## (Results|Related results|Related facts|Temporal facts|Table query|Summary|Graph queries|Graph context|Sources)\n\n(?:The chunks retrieved for this query|The results for this query|Facts from the knowledge graph|Dated facts relevant to this query|Answers from searching the connected|Counts and lists of the collection|The graph queries the search ran|What the knowledge graph records|The documents the results above came from)/gm;
+const SECTION_START = /^## ([^\n]+)\n\n([^\n]+)/gm;
+const SECTION_INTROS = new Map([
+  ["Results", /^(?:The chunks retrieved|The results) for this query/],
+  ["Related results", /^The results for this query/],
+  ["Related facts", /^Facts from the knowledge graph/],
+  ["Temporal facts", /^Dated facts relevant to this query/],
+  ["Table query", /^Answers from searching the connected/],
+  ["Summary", /^Counts and lists of the collection/],
+  ["Graph queries", /^The graph queries the search ran/],
+  ["Graph context", /^What the knowledge graph records/],
+  ["Sources", /^The documents the results above came from/]
+]);
 
 export function serverResultStarts(text, chunks) {
   const candidates = [...`${text}\n`.matchAll(RESULT_START)].flatMap((match) => {
@@ -220,6 +231,7 @@ export function serverResultStarts(text, chunks) {
 
 function splitServerSection(text, chunks) {
   const results = serverResultStarts(text, chunks);
+  if (!results.length) return [{ text, isResult: false, rank: 0 }];
   const firstResult = results[0]?.offset ?? Infinity;
   const last = results.at(-1);
   const lastText = escapeContextTag(chunks?.[last?.rank - 1]?.[completeChunkText] ?? "");
@@ -229,7 +241,7 @@ function splitServerSection(text, chunks) {
   const found = contentLabel ? text.indexOf(lastText, last.offset + contentLabel.index + contentLabel[0].length) : -1;
   const lastContentEnd = found >= 0 ? found + lastText.length : Infinity;
   const sections = [...text.matchAll(SECTION_START)]
-    .filter(({ index }) => index < firstResult || index > lastContentEnd)
+    .filter((match) => (match.index < firstResult || match.index > lastContentEnd) && SECTION_INTROS.get(match[1])?.test(match[2]))
     .map((match) => ({ offset: match.index, rank: match[1] === "Sources" ? Infinity : 0 }));
   const starts = [...results, ...sections].sort((a, b) => a.offset - b.offset);
   if (starts[0]?.offset !== 0) starts.unshift({ offset: 0, rank: 0 });

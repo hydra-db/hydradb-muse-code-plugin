@@ -31,7 +31,10 @@ wrapper. For long recall, the plugin fits whole results in the preview and
 points to a private file in `.hydradb-plugin-data/recall/`. The model can use
 `muse.read_file` in line ranges to see the complete text. An oversized
 `query --json` stays machine-readable and may include `additionalContextPath`
-for the same reason. Later overflow writes clean up files older than a week.
+for the same reason. If a single line is too long for Read, a separate
+`additionalContextReadPath` provides a soft-wrapped view without changing the
+exact text in `additionalContextPath`. Later overflow writes clean up files
+older than a week.
 Custom Muse tool-output limits can further restrict what the host shows.
 
 There is no plugin-wide default cap on server text. Set `maxContextChars`

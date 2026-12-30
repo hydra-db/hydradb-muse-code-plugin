@@ -1069,10 +1069,14 @@ async function handleRecall(args, commandName = "recall") {
       memory: structuredRecallResult(payload.memory),
       knowledge: structuredRecallResult(payload.knowledge)
     };
-    const file = serverText && commandResultBytes(JSON.stringify(result)) > HOST.commandOutputBytes
+    const saved = serverText && commandResultBytes(JSON.stringify(result)) > HOST.commandOutputBytes
       ? await saveRecallOutput(runtime.configResult.projectRoot, result.additionalContext)
-      : "";
-    emitJson(file ? { additionalContextPath: file, ...result } : result);
+      : null;
+    emitJson(saved ? {
+      ...(saved.file === saved.readPath ? {} : { additionalContextReadPath: saved.readPath }),
+      additionalContextPath: saved.file,
+      ...result
+    } : result);
     return;
   }
 
