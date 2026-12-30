@@ -239,6 +239,38 @@ test("an oversized single result is readable in line ranges without changing the
   });
 });
 
+test("complete results from both backends keep their labels within a tight hook budget", async () => {
+  await isolated("recall-both-labels", {
+    HYDRADB_SEARCH_MODE: "both", HYDRADB_MAX_CONTEXT_CHARS: "1500", HYDRADB_AUTO_INGEST: "false"
+  }, async ({ sim, sb }) => {
+    const expected = {};
+    for (const kind of ["memory", "knowledge"]) {
+      const text = `${kind} first result. ${"The schedule is verified. ".repeat(10)}${kind} final marker.`;
+      const chunks = [text, "A second, oversized answer. ".repeat(150)].map((chunk_content, i) => ({
+        source_id: `${kind}-${i + 1}`, title: `${kind} answer ${i + 1}`, chunk_content
+      }));
+      const llm_prompt = `${"Reference preamble. ".repeat(28)}\n\n` +
+        "## Results\n\nThe chunks retrieved for this query are ranked by relevance.\n\n" +
+        chunks.map(({ source_id, title, chunk_content }, i) =>
+          `### ${i + 1}. ${title}\n- **Relevance:** 0.95\n- **Id:** ${source_id}\n\n**Original content:**\n${chunk_content}`
+        ).join("\n\n");
+      sim.setQueryData(kind, { chunks, llm_prompt });
+      expected[kind] = text;
+    }
+    const hook = await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "both", "find the schedule"));
+    assertHookContract("user-prompt-submit", hook);
+    assert.ok(Buffer.byteLength(hook.stdout) <= 16 * 1024);
+    const context = hookContext(parseStdoutJson(hook.stdout));
+    assert.ok(context.length <= 1500);
+    const [, memory = ""] = context.split("\n=== MEMORY CONTEXT ===\n");
+    const [memoryBody, knowledgeBody = ""] = memory.split("\n=== KNOWLEDGE CONTEXT ===\n");
+    assert.ok(memoryBody.includes(expected.memory), `the complete memory result must follow its backend label:\n${context}`);
+    assert.ok(knowledgeBody.includes(expected.knowledge), `the complete knowledge result must follow its backend label:\n${context}`);
+    assert.doesNotMatch(context, /^### 2\./m);
+    assert.match(context, /2 of 4 results(?: and \d+ other parts?)? omitted; use Read/);
+  });
+});
+
 // ---- route family x simulated result ---------------------------------------------------
 
 /**

@@ -97,6 +97,8 @@ function hasTableData(value) {
   return lists.length ? lists.some((list) => list.length) || Boolean(value.error) : Object.keys(value).length > 0;
 }
 
+const contextHeading = (label) => `=== ${label} CONTEXT ===`;
+
 // Mirrors HydraDB's documented `buildContextString` reference formatter
 // (docs: essentials/v2/api-results): ENTITY PATHS, then per chunk a `Chunk N` /
 // `Source:` / text block followed by its Graph Relations and Extra Context, each
@@ -121,7 +123,7 @@ export function buildContextString(label, result, { unbounded = false } = {}) {
   }
 
   if (usesServerPrompt(result)) {
-    lines.push(`=== ${label} CONTEXT ===`, result.llmPrompt);
+    lines.push(contextHeading(label), result.llmPrompt);
     return lines.join("\n");
   }
 
@@ -146,7 +148,7 @@ export function buildContextString(label, result, { unbounded = false } = {}) {
   }
 
   if (Array.isArray(result.chunks) && result.chunks.length) {
-    lines.push(`=== ${label} CONTEXT ===`);
+    lines.push(contextHeading(label));
     for (let index = 0; index < result.chunks.length; index += 1) {
       const chunk = result.chunks[index];
       lines.push(`Chunk ${index + 1}`);
@@ -256,7 +258,16 @@ function fitServerSections(sections, fits, restPath) {
   const whole = sections.map(({ text }) => text).join("\n\n");
   if (fits(whole)) return whole;
 
-  const parts = sections.flatMap(({ text, result }) => splitServerSection(`${text}\n\n`, result.chunks));
+  const groups = sections.map(({ label, text, result }) => ({
+    heading: contextHeading(label),
+    parts: splitServerSection(`${text}\n\n`, result.chunks)
+  }));
+  const parts = groups.flatMap((group) => group.parts);
+  const render = () => groups.map(({ heading, parts }) => {
+    const included = parts.filter((part) => part.included);
+    const text = included.map((part) => part.text).join("");
+    return !parts[0].included && included.some(({ isResult }) => isResult) ? `${heading}\n${text}` : text;
+  }).join("").trimEnd();
   const resultCount = parts.filter(({ isResult }) => isResult).length;
   const omitted = (results, other, path) => {
     const left = [results && `${results} of ${resultCount} results`, other && `${other} other part${other === 1 ? "" : "s"}`].filter(Boolean);
@@ -267,17 +278,14 @@ function fitServerSections(sections, fits, restPath) {
   const reserve = `\n${omitted(resultCount, otherCount, restPath)}`;
   const priority = ({ rank, text }) => rank === 0 && !fits(text.repeat(4)) ? Infinity : rank;
   const ordered = parts.map((part) => ({ part, priority: priority(part) })).sort((a, b) => a.priority - b.priority);
-  let shown = "";
   for (const { part } of ordered) {
-    if (fits(`${shown}${part.text}${reserve}`)) {
-      part.included = true;
-      shown += part.text;
-    }
+    part.included = true;
+    if (!fits(render() + reserve)) part.included = false;
   }
   const hidden = parts.filter(({ included }) => !included);
   const hiddenResults = hidden.filter(({ isResult }) => isResult).length;
   return [
-    parts.filter(({ included }) => included).map(({ text }) => text).join("").trimEnd(),
+    render(),
     omitted(hiddenResults, hidden.length - hiddenResults, restPath)
   ].filter(Boolean).join("\n");
 }
@@ -307,7 +315,7 @@ export function buildHydraContextBlock({
   const isServerText = usesServerPrompt(memory) || usesServerPrompt(knowledge);
   const sections = [["MEMORY", memory], ["KNOWLEDGE", knowledge]]
     .filter(([, result]) => result)
-    .map(([label, result]) => ({ result, text: escapeContextTag(buildContextString(label, result, { unbounded: isServerText })) }))
+    .map(([label, result]) => ({ label, result, text: escapeContextTag(buildContextString(label, result, { unbounded: isServerText })) }))
     .filter(({ text }) => text);
   if (!sections.length && !errors.length) return "";
 

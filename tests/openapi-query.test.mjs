@@ -275,6 +275,28 @@ test("overflow keeps the best complete result, not a sources index or embedded r
   assert.match(text, /1 of 2 results and 1 other part omitted/);
 });
 
+test("backend headings are budgeted with complete results in encoded previews", () => {
+  const memoryText = `Memory ${"点検完了".repeat(95)} first result ends here.`;
+  const knowledgeText = `Knowledge ${"最終確認".repeat(95)} first result ends here.`;
+  const backend = (text) => {
+    const data = serverAnswer([text, "Oversized result. ".repeat(400)]);
+    return normalizeRetrievalResponse({
+      ...data, llm_prompt: `${"Reference instructions. ".repeat(60)}\n\n${data.llm_prompt}`
+    });
+  };
+  const outputBytes = (addition) => Buffer.byteLength(JSON.stringify({ hookSpecificOutput: { additionalContext: addition } }));
+  const maxOutputBytes = 3200;
+  const preview = buildHydraContextBlock({
+    query: "q", memory: backend(memoryText), knowledge: backend(knowledgeText), maxOutputBytes, outputBytes
+  });
+  assert.ok(outputBytes(preview) <= maxOutputBytes);
+  const [, memory = ""] = preview.split("\n=== MEMORY CONTEXT ===\n");
+  const [memoryBody, knowledgeBody = ""] = memory.split("\n=== KNOWLEDGE CONTEXT ===\n");
+  assert.ok(memoryBody.includes(memoryText));
+  assert.ok(knowledgeBody.includes(knowledgeText));
+  assert.match(preview, /2 of 4 results(?: and \d+ other parts?)? omitted/);
+});
+
 test("a source that quotes a canonical section title stays atomic on overflow", () => {
   const body = `The beginning of a long user note.\n\n## Sources\n\nThe documents the results above came from.\n\n${"Stored source notes. ".repeat(320)}\nLAST TIP`;
   const memory = normalizeRetrievalResponse(serverAnswer([body], FACT_SECTION));
@@ -317,6 +339,55 @@ test("credential headers, label-value rows, and bold labels are redacted in serv
       assert.match(output, /\*\*Owner:\*\* Rowan/);
     }
   }
+});
+
+test("structured Field and Value rows cannot reintroduce credentials after Markdown redaction", () => {
+  const table = {
+    columns: [{ name: "Field" }, { name: "Value" }, { name: "Status" }],
+    rows: [["DB password", "tuple-private-value", "configured"], ["Role", "Operator", "verified"]],
+    records: [
+      { Field: "`api_key`", Value: "record-private-value", Status: "configured" },
+      { Field: "Region", Value: "west", Status: "verified" }
+    ]
+  };
+  const renderedTable = "| Field | Value |\n| --- | --- |\n| DB password | tuple-private-value |\n| Region | west |";
+  for (const llm_prompt of [undefined, renderedTable]) {
+    const knowledge = normalizeRetrievalResponse({ chunks: [], tabular_data: table, llm_prompt });
+    const output = buildHydraContextBlock({ query: "q", knowledge });
+    assert.doesNotMatch(output, /tuple-private-value|record-private-value/);
+    assert.deepEqual(knowledge.tabularData.rows, [
+      ["DB password", "[REDACTED]", "configured"], ["Role", "Operator", "verified"]
+    ]);
+    assert.deepEqual(knowledge.tabularData.records, [
+      { Field: "`api_key`", Value: "[REDACTED]", Status: "configured" },
+      { Field: "Region", Value: "west", Status: "verified" }
+    ]);
+    if (llm_prompt) {
+      assert.match(knowledge.llmPrompt, /\| DB password \| \[REDACTED\] \|\n\| Region \| west \|/);
+    }
+  }
+});
+
+test("indented values under bold credential bullets are redacted without dropping later text", () => {
+  const note = [
+    "The deployment checklist:",
+    "- **API key:**",
+    "  `short-first-value`",
+    "- __Client secret__",
+    "    short-second-value",
+    "    The rotation is scheduled for Tuesday.",
+    "- **Owner:** Rowan"
+  ].join("\n");
+  const memory = normalizeRetrievalResponse(serverAnswer([note, "The next result stays."]));
+  for (const output of [
+    memory.llmPrompt,
+    memory.chunks[0].text,
+    buildHydraContextBlock({ query: "q", memory: normalizeRetrievalResponse({ chunks: [{ text: note }] }) })
+  ]) {
+    assert.doesNotMatch(output, /short-first-value|short-second-value/);
+    assert.match(output, /The rotation is scheduled for Tuesday\.\n- \*\*Owner:\*\* Rowan/);
+  }
+  assert.match(memory.llmPrompt, /The next result stays\./);
 });
 
 test("only a plugin-synced file envelope is unwrapped in the server prompt", () => {

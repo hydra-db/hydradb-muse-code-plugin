@@ -424,6 +424,7 @@ const columnName = (cell) => typeof cell === "string"
   : "";
 const tableDivider = (row) => splitTableRow(row).every((cell) => /^\s*:?-+:?\s*$/.test(cell));
 const BOLD_LABEL = /(\*\*|__)([A-Za-z0-9_ .\\/()-]{1,100}?)(?:[:=]\1|\1[ \t]*[:=])[ \t]*/g;
+const BOLD_BULLET_LABEL = /^([ \t]*)[-*+][ \t]+(\*\*|__)([A-Za-z0-9_ .\\/()-]{1,100}?)(?:[:=]\2|\2(?:[ \t]*[:=])?)[ \t]*$/;
 
 function redactBoldCredentials(line) {
   const labels = [...line.matchAll(BOLD_LABEL)];
@@ -442,17 +443,31 @@ function redactBoldCredentials(line) {
   return output + line.slice(cursor);
 }
 
+function credentialValueColumn(columns, values) {
+  const label = columns.findIndex((name) => /^(?:key|label|field|property|name|setting|variable)$/i.test(name));
+  if (label < 0 || !isCredentialKey(columnName(values[label]))) return -1;
+  return columns.findIndex((name) => /^(?:value|contents|details)$/i.test(name));
+}
+
 function mapTableRows(table, redact) {
   if (Array.isArray(table)) return table.map((item) => mapTableRows(item, redact));
   if (!table || typeof table !== "object") return table;
   const columns = Array.isArray(table.columns)
-    ? table.columns.map((column) => typeof column === "string" ? column : column?.name ?? column?.key)
+    ? table.columns.map((column) => columnName(typeof column === "string" ? column : column?.name ?? column?.key))
     : [];
-  const mapRows = (rows) => rows.map((row) => Array.isArray(row)
-    ? row.map((value, index) => isCredentialKey(columnName(columns[index] ?? "")) ? redact(value) : value)
-    : row && typeof row === "object"
-      ? Object.fromEntries(Object.entries(row).map(([key, value]) => [key, isCredentialKey(key) ? redact(value) : value]))
-      : row);
+  const mapRows = (rows) => rows.map((row) => {
+    if (!row || typeof row !== "object") return row;
+    const positional = Array.isArray(row);
+    const keys = positional ? null : Object.keys(row);
+    const names = positional ? columns : keys.map(columnName);
+    const values = positional ? row : Object.values(row);
+    const credential = credentialValueColumn(names, values);
+    const safe = values.map((value, index) => {
+      const wholeColumn = isCredentialKey(names[index] ?? "");
+      return wholeColumn || index === credential ? redact(value, wholeColumn) : value;
+    });
+    return positional ? safe : Object.fromEntries(keys.map((key, index) => [key, safe[index]]));
+  });
   return {
     ...table,
     ...(Array.isArray(table.records) ? { records: mapRows(table.records) } : {}),
@@ -462,13 +477,24 @@ function mapTableRows(table, redact) {
 
 function redactRecallMarkdown(text, table) {
   const unsafeValues = new Set();
-  const addValue = (value) => {
-    if (value && typeof value === "object") Object.values(value).forEach(addValue);
-    else if (value != null && String(value).trim()) unsafeValues.add(String(value).trim());
+  const unsafeColumnValues = new Set();
+  const addValue = (value, wholeColumn) => {
+    if (value && typeof value === "object") {
+      Object.values(value).forEach((entry) => addValue(entry, wholeColumn));
+    } else if (value != null && String(value).trim()) {
+      const term = String(value).trim();
+      unsafeValues.add(term);
+      if (wholeColumn) unsafeColumnValues.add(term);
+    }
   };
   mapTableRows(table, addValue);
   const lines = text.split("\n");
   for (let i = 0; i < lines.length; i++) {
+    const bullet = BOLD_BULLET_LABEL.exec(lines[i]);
+    if (bullet && isCredentialKey(columnName(bullet[3]))) {
+      const indent = /^[ \t]+(?=\S)/.exec(lines[i + 1] ?? "")?.[0];
+      if (indent && indent.length > bullet[1].length) lines[i + 1] = `${indent}[REDACTED:credential-label]`;
+    }
     if (!lines[i + 1]?.trim() || !lines[i].includes("|") || !tableDivider(lines[i + 1])) {
       lines[i] = redactBoldCredentials(lines[i]);
       continue;
@@ -479,21 +505,19 @@ function redactRecallMarkdown(text, table) {
       continue;
     }
     const unsafe = new Set(columns.flatMap((name, index) => isCredentialKey(name) ? [index] : []));
-    const labelIndex = columns.findIndex((name) => /^(?:key|label|field|property|name|setting|variable)$/i.test(name));
-    const valueIndex = columns.findIndex((name) => /^(?:value|contents|details)$/i.test(name));
     const rows = [];
     let end = i + 2;
     for (; end < lines.length && lines[end].includes("|"); end++) {
       const cells = splitTableRow(lines[end]);
       cells.forEach((cell, index) => {
-        if (unsafeValues.has(cellText(cell))) unsafe.add(index);
+        if (unsafeColumnValues.has(cellText(cell))) unsafe.add(index);
       });
       rows.push(cells);
     }
     rows.forEach((cells, offset) => {
-      const credentialRow = labelIndex >= 0 && valueIndex >= 0 && isCredentialKey(columnName(cells[labelIndex]));
+      const credential = credentialValueColumn(columns, cells);
       const safe = cells.map((cell, index) =>
-        unsafe.has(index) || (credentialRow && index === valueIndex) ? " [REDACTED] " : redactBoldCredentials(cell)
+        unsafe.has(index) || index === credential || unsafeValues.has(cellText(cell)) ? " [REDACTED] " : redactBoldCredentials(cell)
       );
       if (safe.some((cell, index) => cell !== cells[index])) lines[i + 2 + offset] = `|${safe.join("|")}|`;
     });
